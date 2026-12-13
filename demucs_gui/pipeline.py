@@ -69,7 +69,7 @@ def process_file(
             render_size = size * 0.5 if render else 0
             if render:
                 stem_mix.apply_in_place(mix, stems[name], strength, reduction,
-                                        stage(start, render_size), cancelled)
+                                        stage(start, render_size), cancelled, options)
                 if index == len(requested) - 1:
                     mix.unlink()
             report = stage(start + render_size, size - render_size)

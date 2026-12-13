@@ -18,6 +18,47 @@ def t(source, **fields):
 
 
 EN = {
+    "앙상블": "Ensemble", "기본 고품질": "Balanced quality", "정밀 분리": "Precision separation",
+    "원음 보존": "Preserve detail", "최고 품질 앙상블": "Highest quality ensemble",
+    "Demucs 표준 모델입니다. 처음 사용하는 가중치는 분리 시작 시 내려받습니다.":
+        "Standard Demucs model. Model weights download the first time you use them.",
+    "스템별로 미세 조정한 Demucs 모델입니다. 처음 분리할 때 선택한 스템에 따라 84~337 MB를 내려받습니다.":
+        "Demucs fine-tuned for each stem. The first download is 84–337 MB, depending on the stems selected.",
+    "Demucs로 기타와 피아노를 따로 분리합니다. 2·4스템 출력도 선택할 수 있습니다.":
+        "Separates guitar and piano with Demucs. You can also export two or four stems.",
+    "여러 MDX 모델의 결과를 합칩니다. 처음 사용하는 가중치는 분리 시작 시 내려받습니다.":
+        "Combines several MDX models. Model weights download the first time you use them.",
+    "보컬을 추출하고 원본에서 보컬을 빼 반주를 만듭니다. 첫 사용 시 639 MB를 내려받습니다.":
+        "Extracts vocals and subtracts them from the mix to make the instrumental. The first download is 639 MB.",
+    "멜 대역 모델로 보컬을 추출하고 원본에서 보컬을 빼 반주를 만듭니다. 첫 사용 시 1,008 MB를 내려받습니다.":
+        "Extracts vocals across mel bands and subtracts them from the mix to make the instrumental. The first download is 1,008 MB.",
+    "보컬·드럼·베이스·그 외 악기·기타·피아노를 분리합니다. 첫 사용 시 699 MB를 내려받습니다.":
+        "Separates vocals, drums, bass, other instruments, guitar and piano. The first download is 699 MB.",
+    'RoFormer 6S 가중치의 라이선스가 명시되지 않았습니다. 사용 전에 '
+    '<a href="{url}">모델 출처와 이용 조건</a>을 확인하세요.':
+        'The RoFormer 6S weights have no stated license. Check the '
+        '<a href="{url}">model source and terms</a> before use.',
+    "Demucs FT와 BS-RoFormer를 차례로 실행해 합칩니다. 첫 사용 시 84~337 MB와 639 MB를 내려받습니다.":
+        "Runs Demucs FT and BS-RoFormer in sequence and combines their outputs. Initial downloads are 84–337 MB and 639 MB.",
+    "잔여음 자동 억제": "Adaptive bleed reduction",
+    "오디오에 맞춰 설정한 최대 억제량 안에서 강도를 조절합니다.":
+        "Adjusts reduction to the audio, up to the selected maximum.",
+    "작은 소리 보호": "Protect quiet sounds",
+    "약한 보컬과 악기의 잔향이 잘리지 않도록 억제를 줄입니다.":
+        "Eases reduction to preserve quiet vocals and instrument tails.",
+    "대역별로 최대 억제량의 몇 %를 적용할지 정합니다. 0%는 해당 대역을 그대로 둡니다.":
+        "Set each band's share of the maximum reduction. 0% leaves that band unchanged.",
+    "저역": "Low", "중역": "Mid", "고역": "High",
+    "약 250 Hz 이하": "Below about 250 Hz", "약 250 Hz~4 kHz": "About 250 Hz to 4 kHz",
+    "약 4 kHz 이상": "Above about 4 kHz", "저역 억제 비율": "Low band reduction",
+    "중역 억제 비율": "Mid band reduction", "고역 억제 비율": "High band reduction",
+    "반주 생성 방식": "Instrumental method", "악기 스템 합산": "Sum instrument stems",
+    "원본에서 보컬 빼기": "Subtract vocals from mix", "두 방식 혼합": "Blend both methods",
+    "혼합은 악기 합산과 보컬 빼기를 절반씩 사용합니다. 앙상블에서는 Demucs 반주에 적용합니다.":
+        "Blend uses equal parts of the instrumental sum and the mix minus vocals. In Ensemble this applies to the Demucs instrumental.",
+    "반복 실행 시 시드 고정": "Use a fixed seed", "시드": "Seed", "고정 시드": "Fixed seed",
+    "같은 파일과 설정에 같은 시프트 위치를 사용합니다. 해제하면 실행마다 새 위치를 고릅니다.":
+        "Uses the same shift positions for repeated runs. Clear this option to choose new positions each time.",
     "전체 스템 (각각 저장)": "All stems (separate files)",
     "보컬": "Vocals", "반주": "Instrumental", "드럼": "Drums", "베이스": "Bass",
     "보컬에는 말소리와 배경곡의 노랫소리가 함께 남을 수 있습니다.":
@@ -109,4 +150,11 @@ EN = {
     "분리 시작 · {count}개": "Started · {count} file(s)",
     "{name} · 처리 시작 · {model} · {format} · {quality}":
         "{name} · Started · {model} · {format} · {quality}",
+    "원본과 분리 결과 전환": "Switch between original and result",
+    "같은 위치에서 원본과 선택한 결과를 전환합니다.": "Switch between the original and selected result at the same position.",
+    "시험 분리": "Trial separation", "시험 취소": "Cancel trial",
+    "현재 재생 위치부터 선택한 길이만큼 분리합니다.": "Separate the selected duration from the current playback position.",
+    "시험 구간 길이": "Trial length", "초": " s", "시험 구간 원본": "Trial original",
+    "시험 · {stem}": "Trial · {stem}", "시험 구간 {start}–{end}": "Trial {start}–{end}",
+    "시험 분리 실패 · {detail}": "Trial separation failed · {detail}", "시험 분리 실패": "Trial separation failed",
 }

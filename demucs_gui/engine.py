@@ -6,12 +6,14 @@ import hashlib
 import os
 import random
 import tempfile
-from contextlib import ExitStack
+import threading
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Callable
 from urllib.request import urlopen
 
 from .backend_i18n import msg
+from .config import FIXED_MODES
 
 
 Progress = Callable[[float, str], None]
@@ -19,6 +21,7 @@ Cancellation = Callable[[], bool]
 SAMPLE_RATE = 44100
 FOUR_SOURCES = ("drums", "bass", "other", "vocals")
 SUPPORTED_MODELS = {"htdemucs", "htdemucs_ft", "htdemucs_6s", "mdx_extra"}
+_INFERENCE_RNG_LOCK = threading.RLock()
 
 
 def _check_cancel(cancelled: Cancellation) -> None:
@@ -51,6 +54,20 @@ def _stem_groups(options):
     return sources, groups
 
 
+def _projection(groups, method):
+    """Linear combination of raw model stems, before adding any original mix."""
+    coefficients = {name: dict.fromkeys(group, 1.0) for name, group in groups.items()}
+    if "accompaniment" in groups and method != "sum":
+        if method == "subtract":
+            coefficients["accompaniment"] = {"vocals": -1.0}
+        elif method == "blend":
+            coefficients["accompaniment"] = dict.fromkeys(groups["accompaniment"], 0.5)
+            coefficients["accompaniment"]["vocals"] = -0.5
+        else:
+            raise ValueError(msg("반주 생성 방식을 확인해 주세요."))
+    return coefficients
+
+
 def _cached(path: Path, checksum: str, cancelled: Cancellation) -> bool:
     if not path.is_file():
         return False
@@ -62,11 +79,11 @@ def _cached(path: Path, checksum: str, cancelled: Cancellation) -> bool:
     return digest.hexdigest().startswith(checksum)
 
 
-def _checkpoint(url: str, cache: Path, notify, cancelled: Cancellation) -> Path:
+def _checkpoint(url: str, cache: Path, notify, cancelled: Cancellation, *, sha256=None) -> Path:
     """Publish a verified file atomically, including when two jobs download it."""
     filename = url.rsplit("/", 1)[-1]
     destination = cache / filename
-    expected = destination.stem.split("-")[1]
+    expected = sha256 or destination.stem.split("-")[1]
     if _cached(destination, expected, cancelled):
         return destination
 
@@ -116,7 +133,8 @@ def _load_ensemble(options, sources, groups, device, progress, cancelled):
     signatures = manifest["models"]
     weights = manifest.get("weights", [[1.0] * len(sources) for _ in signatures])
     totals = [sum(column) for column in zip(*weights)]
-    selected = {s for group in groups.values() for s in group}
+    projection = _projection(groups, options.accompaniment_method)
+    selected = {s for group in projection.values() for s in group}
     # Each htdemucs_ft checkpoint contributes to exactly one stem.
     needed = [(slot, sig, row) for slot, (sig, row) in enumerate(zip(signatures, weights))
               if any(w and s in selected for s, w in zip(sources, row))]
@@ -138,8 +156,8 @@ def _load_ensemble(options, sources, groups, device, progress, cancelled):
                 or model.audio_channels != 2):
             raise RuntimeError(msg("모델의 스템 구성 또는 오디오 규격이 예상과 다릅니다."))
         mix = []
-        for group in groups.values():
-            mix.append([row[i] / totals[i] if s in group else 0.0
+        for group in projection.values():
+            mix.append([group.get(s, 0.0) * row[i] / totals[i]
                         for i, s in enumerate(model.sources)])
         ensemble[slot] = model.to(device), torch.tensor(mix, dtype=torch.float32, device=device)
     return ensemble
@@ -273,7 +291,8 @@ def _separate_ht(source, writers, ensemble, groups, options, mean, std, device, 
             last_pass[row] = len(passes) - 1
 
     written = set()
-    dc = [len(group) * mean for group in groups.values()]
+    projection = _projection(groups, options.accompaniment_method)
+    dc = [sum(group.values()) * mean for group in projection.values()]
     active_passes = sum(step is not None for step in passes)
     completed = 0
     for index, step in enumerate(passes):
@@ -320,7 +339,8 @@ def _separate_mdx(source, writers, ensemble, groups, options, mean, std, device,
     seconds = min(8.0, *(float(model.segment) for model, _ in ensemble))
     window = int(SAMPLE_RATE * seconds) - (SAMPLE_RATE // 2 if options.shifts else 0)
     repeats = max(1, options.shifts)
-    dc = torch.tensor([len(group) * mean for group in groups.values()],
+    projection = _projection(groups, options.accompaniment_method)
+    dc = torch.tensor([sum(group.values()) * mean for group in projection.values()],
                       dtype=torch.float32, device=device).reshape(-1, 1, 1)
 
     @torch.inference_mode()
@@ -344,16 +364,9 @@ def _separate_mdx(source, writers, ensemble, groups, options, mean, std, device,
     _overlap_add(source, writers, window, options.overlap, predict, cancelled)
 
 
-def separate(input_pcm: Path, work_dir: Path, options, progress: Progress,
-             cancelled: Cancellation) -> dict[str, Path]:
-    """Separate stereo 44.1 kHz PCM. Progress is fractional and paths are temporary."""
-    _check_cancel(cancelled)
-    import soundfile as sf
+def _device(options, progress):
     import torch
 
-    sources, groups = _stem_groups(options)
-    if not 0 <= options.shifts <= 10 or not 0 <= options.overlap <= 0.99:
-        raise ValueError(msg("Shifts 또는 Overlap이 지원 범위를 벗어났습니다."))
     device = options.device
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -365,13 +378,29 @@ def separate(input_pcm: Path, work_dir: Path, options, progress: Progress,
         torch.set_num_threads(min(8, max(1, (os.cpu_count() or 2) // 2)))
     label = f"GPU · {torch.cuda.get_device_name()}" if device == "cuda" else "CPU"
     progress(0.0, msg("{device} · 모델 준비 중", device=label))
+    return device, label
+
+
+def _demucs(input_pcm, work_dir, options, progress, cancelled):
+    _check_cancel(cancelled)
+    import soundfile as sf
+
+    sources, groups = _stem_groups(options)
+    if not 0 <= options.shifts <= 10 or not 0 <= options.overlap <= 0.99:
+        raise ValueError(msg("Shifts 또는 Overlap이 지원 범위를 벗어났습니다."))
+    device, label = _device(options, progress)
     with sf.SoundFile(input_pcm) as source:
         if source.frames <= 0 or source.channels != 2 or source.samplerate != SAMPLE_RATE:
             raise ValueError(msg("44.1 kHz 스테레오 PCM 입력이 필요합니다."))
         ensemble = _load_ensemble(options, sources, groups, device, progress, cancelled)
         mean, std = _normalization(source, progress, cancelled)
+        mix_share = 0.0
+        if "accompaniment" in groups:
+            mix_share = {"sum": 0.0, "subtract": 1.0, "blend": 0.5}[options.accompaniment_method]
+        inference_end = 0.97 if mix_share else 1.0
+
         def report(done):
-            progress(0.08 + 0.92 * done, msg("{device} · 스템 분리 중", device=label))
+            progress(0.08 + (inference_end - 0.08) * done, msg("{device} · 스템 분리 중", device=label))
 
         work_dir.mkdir(parents=True, exist_ok=True)
         folder = Path(tempfile.mkdtemp(prefix="stems-", dir=work_dir))
@@ -387,9 +416,60 @@ def separate(input_pcm: Path, work_dir: Path, options, progress: Progress,
                 _check_cancel(cancelled)
                 if any(writer.tell() != source.frames for writer in writers):
                     raise RuntimeError(msg("완성된 스템의 샘플 수가 입력과 다릅니다."))
+                if mix_share:
+                    writer = writers[list(paths).index("accompaniment")]
+                    source.seek(0)
+                    label_mix = msg("원본과 보컬로 반주 구성 중")
+                    for block in source.blocks(blocksize=131072, dtype="float32", always_2d=True):
+                        _check_cancel(cancelled)
+                        start = source.tell() - len(block)
+                        writer.seek(start)
+                        result = writer.read(len(block), dtype="float32", always_2d=True)
+                        result += block * mix_share
+                        writer.seek(start)
+                        writer.write(result)
+                        progress(inference_end + (1 - inference_end) * source.tell() / source.frames, label_mix)
         except BaseException:
             for path in paths.values():
                 path.unlink(missing_ok=True)
             folder.rmdir()
             raise
     return paths
+
+
+@contextmanager
+def _fixed_seed(seed, device):
+    """Isolate the RNGs used by upstream inference, including nested ensemble jobs."""
+    with _INFERENCE_RNG_LOCK:
+        if seed is None:
+            yield
+            return
+        import numpy as np
+        import torch
+
+        devices = [torch.cuda.current_device()] if device != "cpu" and torch.cuda.is_available() else []
+        python_state = random.getstate()
+        numpy_state = np.random.get_state()
+        with torch.random.fork_rng(devices=devices):
+            try:
+                random.seed(seed)
+                np.random.seed(seed % (2**32))
+                torch.random.default_generator.manual_seed(seed)
+                for index in devices:
+                    torch.cuda.default_generators[index].manual_seed(seed)
+                yield
+            finally:
+                np.random.set_state(numpy_state)
+                random.setstate(python_state)
+
+
+def separate(input_pcm: Path, work_dir: Path, options, progress: Progress,
+             cancelled: Cancellation) -> dict[str, Path]:
+    """Separate stereo 44.1 kHz PCM. Progress is fractional and paths are temporary."""
+    _check_cancel(cancelled)
+    if options.model in FIXED_MODES:
+        from .roformer import separate as run
+    else:
+        run = _demucs
+    with _fixed_seed(options.seed, options.device):
+        return run(input_pcm, work_dir, options, progress, cancelled)

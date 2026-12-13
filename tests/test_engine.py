@@ -135,11 +135,13 @@ class EngineTests(unittest.TestCase):
         def checkpoint(url, cache, notify, cancelled):
             return Path(url.rsplit("/", 1)[1].split("-")[0])
 
-        for length, shifts, overlap, target in [
-            (9, 1, 0.25, "vocals"), (541, 0, 0.25, "all"),
-            (541, 3, 0.375, "all"), (541, 3, 0.375, "vocals"), (541, 3, 0.375, "accompaniment"),
+        for length, shifts, overlap, target, method in [
+            (9, 1, 0.25, "vocals", "sum"), (541, 0, 0.25, "all", "sum"),
+            (541, 3, 0.375, "all", "sum"), (541, 3, 0.375, "vocals", "sum"),
+            (541, 3, 0.375, "accompaniment", "sum"), (541, 2, 0.5, "all", "subtract"),
+            (541, 2, 0.25, "accompaniment", "subtract"), (541, 2, 0.375, "accompaniment", "blend"),
         ]:
-            with self.subTest(length=length, shifts=shifts, target=target), tempfile.TemporaryDirectory() as tmp:
+            with self.subTest(length=length, shifts=shifts, target=target, method=method), tempfile.TemporaryDirectory() as tmp:
                 folder = Path(tmp)
                 samples = np.random.default_rng(3).normal(0.2, 0.08, (length, 2)).astype("float32")
                 source = folder / "input.wav"
@@ -152,8 +154,14 @@ class EngineTests(unittest.TestCase):
                 reference = reference * mono.std() + mono.mean()
                 official_rng = random.getstate()
                 expected = {"vocals": reference[3], "accompaniment": reference[:3].sum(dim=0)}
+                complementary = wave - expected["vocals"]
+                if method == "subtract":
+                    expected["accompaniment"] = complementary
+                elif method == "blend":
+                    expected["accompaniment"] = 0.5 * (expected["accompaniment"] + complementary)
 
-                options = Options(shifts=shifts, overlap=overlap, selected_stem=target, device="cpu")
+                options = Options(shifts=shifts, overlap=overlap, selected_stem=target, device="cpu",
+                                  accompaniment_method=method, seed=None)
                 updates = []
                 random.seed(seed)
                 with patch.object(engine, "SAMPLE_RATE", rate), patch.object(engine, "_checkpoint", checkpoint), patch(
@@ -162,7 +170,11 @@ class EngineTests(unittest.TestCase):
                     paths = engine.separate(source, folder, options,
                                             lambda done, _: updates.append(done), lambda: False)
                 self.assertEqual(random.getstate(), official_rng)
-                self.assertEqual(loaded.call_count, {"vocals": 1, "accompaniment": 3, "all": 4}[target])
+                expected_count = 1 if method == "subtract" else {"vocals": 1, "accompaniment": 3, "all": 4}[target]
+                if method == "blend":
+                    expected_count = 4
+                self.assertEqual(loaded.call_count, expected_count)
+                self.assertEqual(set(paths), set(expected) if target == "all" else {target})
                 self.assertEqual(updates, sorted(updates))
                 self.assertEqual(updates[-1], 1.0)
                 for stem, path in paths.items():
@@ -170,6 +182,30 @@ class EngineTests(unittest.TestCase):
                     self.assertEqual(sample_rate, rate)
                     self.assertEqual(data.shape, samples.shape)
                     np.testing.assert_allclose(data.T, expected[stem].detach().numpy(), rtol=2e-5, atol=2e-6)
+
+    def test_fixed_job_seed_replays_all_cpu_rngs_and_restores_them_on_cancel(self):
+        import torch
+
+        options = Options(device="cpu", seed=1927)
+        py_state = random.getstate()
+        np_state = np.random.get_state()
+        th_state = torch.get_rng_state()
+        draws = []
+
+        def sample(*_):
+            draws.append((random.random(), float(np.random.rand()), float(torch.rand(()))))
+            raise InterruptedError
+
+        with patch.object(engine, "_demucs", side_effect=sample):
+            for seed in (1927, 1927, 724):
+                options.seed = seed
+                with self.assertRaises(InterruptedError):
+                    engine.separate(None, None, options, lambda *_: None, lambda: False)
+        self.assertEqual(draws[0], draws[1])
+        self.assertNotEqual(draws[1], draws[2])
+        self.assertEqual(random.getstate(), py_state)
+        np.testing.assert_equal(np.random.get_state(), np_state)
+        self.assertTrue(torch.equal(torch.get_rng_state(), th_state))
 
 
 if __name__ == "__main__":

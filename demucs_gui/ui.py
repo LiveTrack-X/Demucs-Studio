@@ -6,6 +6,7 @@ import json
 import sys
 import threading
 import time
+from tempfile import TemporaryDirectory
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -18,14 +19,14 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QButtonGroup, QComboBox, QDoubleSpinBox,
+    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox,
     QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
     QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QTableWidget,
     QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
-from .config import Options, QUALITY_OPTIONS, STEMS as MODE_STEMS
+from .config import FIXED_MODES, VOCAL_ROFORMERS, Options, QUALITY_OPTIONS, STEMS as MODE_STEMS
 from .backend_i18n import translate_backend
 from .i18n import EN, language, set_language, t
 from .theme import STYLE, glyph
@@ -156,6 +157,13 @@ def disclosure(title, content):
     return switch
 
 
+def checkbox(title):
+    widget = QCheckBox()
+    bind(widget, "setText", title)
+    bind(widget, "setAccessibleName", title)
+    return widget
+
+
 class ChoiceCards(QWidget):
     changed = Signal(str)
 
@@ -242,7 +250,21 @@ MODEL_CARDS = [
     ("htdemucs_ft", "최고 품질", "정밀한 분리"),
     ("htdemucs_6s", "6스템 모델", "기타·피아노 추가"),
     ("mdx_extra", "MDX Extra", "MDX 계열 모델"),
+    ("bs_roformer", "BS-RoFormer", "보컬 · 반주"),
+    ("mel_roformer", "Mel-Band RoFormer", "보컬 · 반주"),
+    ("roformer_6s", "RoFormer 6S", "기타 · 피아노 포함"),
+    ("ensemble", "앙상블", "Demucs + BS-RoFormer"),
 ]
+MODEL_NOTES = {
+    "htdemucs": "Demucs 표준 모델입니다. 처음 사용하는 가중치는 분리 시작 시 내려받습니다.",
+    "htdemucs_ft": "스템별로 미세 조정한 Demucs 모델입니다. 처음 분리할 때 선택한 스템에 따라 84~337 MB를 내려받습니다.",
+    "htdemucs_6s": "Demucs로 기타와 피아노를 따로 분리합니다. 2·4스템 출력도 선택할 수 있습니다.",
+    "mdx_extra": "여러 MDX 모델의 결과를 합칩니다. 처음 사용하는 가중치는 분리 시작 시 내려받습니다.",
+    "bs_roformer": "보컬을 추출하고 원본에서 보컬을 빼 반주를 만듭니다. 첫 사용 시 639 MB를 내려받습니다.",
+    "mel_roformer": "멜 대역 모델로 보컬을 추출하고 원본에서 보컬을 빼 반주를 만듭니다. 첫 사용 시 1,008 MB를 내려받습니다.",
+    "roformer_6s": "보컬·드럼·베이스·그 외 악기·기타·피아노를 분리합니다. 첫 사용 시 699 MB를 내려받습니다.",
+    "ensemble": "Demucs FT와 BS-RoFormer를 차례로 실행해 합칩니다. 첫 사용 시 84~337 MB와 639 MB를 내려받습니다.",
+}
 MODE_CARDS = [
     ("2", "2스템", "보컬 · 반주"),
     ("4", "4스템", "보컬 · 드럼 · 베이스 등"),
@@ -253,10 +275,29 @@ FORMAT_DESCRIPTIONS = {
     "m4a": "AAC 컨테이너", "flac": "무손실 압축",
     "mp4": "MP4 컨테이너", "mkv": "Matroska 컨테이너",
 }
+
+
+@dataclass(frozen=True)
+class SeparationPreset:
+    title: str
+    model: str = "htdemucs_ft"
+    shifts: int = 1
+    overlap: float = 0.50
+    reduction: int = 6
+    auto: bool = False
+    mode: str = "2"
+    stem: str | None = None
+
+
 BUILTIN_PRESETS = {
-    "vocal": ("보컬만 추출", "2", "vocals", 1),
-    "backing": ("반주만 추출", "2", "accompaniment", 1),
-    "instruments": ("악기별 분리", "4", "all", 5),
+    "fast": SeparationPreset("빠른 분리", model="htdemucs", overlap=0.25, reduction=0),
+    "balanced": SeparationPreset("기본 고품질"),
+    "precise": SeparationPreset("정밀 분리", shifts=2),
+    "natural": SeparationPreset("원음 보존", reduction=0),
+    "ensemble": SeparationPreset("최고 품질 앙상블", model="ensemble", auto=True),
+    "vocal": SeparationPreset("보컬만 추출", stem="vocals", overlap=0.25),
+    "backing": SeparationPreset("반주만 추출", stem="accompaniment", overlap=0.25),
+    "instruments": SeparationPreset("악기별 분리", shifts=5, mode="4", stem="all", overlap=0.25),
 }
 
 
@@ -269,6 +310,7 @@ class SettingsPanel(QFrame):
         self.qualities = {}
         self.formats = {"audio": "wav", "video": "mp4"}
         self.kind = "audio"
+        self.demucs_method = "sum"
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(1, 1, 1, 1)
@@ -305,12 +347,14 @@ class SettingsPanel(QFrame):
         local_action(menu, "이름 변경", self.rename_preset_dialog)
         local_action(menu, "삭제", self.delete_preset_dialog)
         self.manage_button.setMenu(menu)
-        preset_row.addWidget(label("프리셋", "groupTitle"))
-        preset_row.addWidget(self.presets, 1)
-        preset_row.addWidget(self.apply_button)
+        preset_row.addWidget(label("프리셋", "groupTitle"), 1)
         preset_row.addWidget(self.save_button)
         preset_row.addWidget(self.manage_button)
         layout.addLayout(preset_row)
+        selection = QHBoxLayout()
+        selection.addWidget(self.presets, 1)
+        selection.addWidget(self.apply_button)
+        layout.addLayout(selection)
         self.presets.currentIndexChanged.connect(self.preset_controls)
         self.apply_button.clicked.connect(self.apply_selected_preset)
         self.save_button.clicked.connect(self.save_preset_dialog)
@@ -318,14 +362,30 @@ class SettingsPanel(QFrame):
         layout.addWidget(divider())
 
         layout.addWidget(label("모델", "groupTitle"))
-        self.model = ChoiceCards(96)
+        self.model = ChoiceCards(125)
         self.model.populate(MODEL_CARDS, "htdemucs_ft")
         self.model.changed.connect(self.model_chosen)
         layout.addWidget(self.model)
+        self.model_note = label("", "subtle")
+        self.model_note.setWordWrap(True)
+        layout.addWidget(self.model_note)
+        self.license_note = QLabel()
+        self.license_note.setWordWrap(True)
+        self.license_note.setTextFormat(Qt.TextFormat.RichText)
+        self.license_note.setOpenExternalLinks(True)
+        bind(self.license_note, "setText",
+             'RoFormer 6S 가중치의 라이선스가 명시되지 않았습니다. 사용 전에 '
+             '<a href="{url}">모델 출처와 이용 조건</a>을 확인하세요.',
+             url="https://huggingface.co/koidn/BS-RoFormer-SW-6stem#license")
+        layout.addWidget(self.license_note)
 
         layout.addWidget(label("분리할 스템", "groupTitle"))
         self.mode = ChoiceCards(118)
         self.mode.populate(MODE_CARDS, "2")
+        self.mode.setStyleSheet("""
+            QPushButton#choiceCard:disabled { background: #f5f6f8; border-color: #e4e7ec; }
+            QLabel#cardTitle:disabled, QLabel#cardDetail:disabled { color: #9299a5; }
+        """)
         bind(self.mode.buttons["6"], "setToolTip", "6스템을 선택하면 6스템 모델로 전환합니다.")
         self.mode.changed.connect(self.mode_chosen)
         layout.addWidget(self.mode)
@@ -339,8 +399,9 @@ class SettingsPanel(QFrame):
         layout.addWidget(divider())
 
         kind_row = QHBoxLayout()
-        kind_row.addWidget(label("출력 형식", "groupTitle"))
-        kind_row.addStretch()
+        kind_title = label("출력 형식", "groupTitle")
+        kind_title.setWordWrap(True)
+        kind_row.addWidget(kind_title, 1)
         self.group = QButtonGroup(self)
         self.kind_buttons = {}
         for key, title, icon in [("audio", "음원", "wave"), ("video", "영상", "video")]:
@@ -408,15 +469,53 @@ class SettingsPanel(QFrame):
             row.addWidget(spin)
             caption = label(title)
             caption.setBuddy(spin)
+            caption.setWordWrap(True)
             details.addWidget(caption, 2 * i, 0)
             details.addWidget(control, 2 * i, 1)
             help_label = label(help_text, "subtle")
             help_label.setWordWrap(True)
             details.addWidget(help_label, 2 * i + 1, 0, 1, 2)
             if spin is self.bleed_reduction_db:
-                control.setEnabled(False)
-                self.separation_strength.valueChanged.connect(
-                    lambda value, row_widget=control: row_widget.setEnabled(value > 0))
+                self.reduction_row = control
+        self.cleanup = QWidget()
+        cleanup = QVBoxLayout(self.cleanup)
+        cleanup.setContentsMargins(0, 0, 0, 0)
+        cleanup.setSpacing(5)
+        self.auto_reduction = checkbox("잔여음 자동 억제")
+        bind(self.auto_reduction, "setToolTip", "오디오에 맞춰 설정한 최대 억제량 안에서 강도를 조절합니다.")
+        self.protect_quiet = checkbox("작은 소리 보호")
+        bind(self.protect_quiet, "setToolTip", "약한 보컬과 악기의 잔향이 잘리지 않도록 억제를 줄입니다.")
+        cleanup.addWidget(self.auto_reduction)
+        cleanup.addWidget(self.protect_quiet)
+        band_note = label("대역별로 최대 억제량의 몇 %를 적용할지 정합니다. 0%는 해당 대역을 그대로 둡니다.", "subtle")
+        band_note.setWordWrap(True)
+        cleanup.addWidget(band_note)
+        bands = QGridLayout()
+        bands.setHorizontalSpacing(8)
+        self.band_levels = {}
+        for column, (band, title, span) in enumerate([
+            ("low", "저역", "약 250 Hz 이하"), ("mid", "중역", "약 250 Hz~4 kHz"), ("high", "고역", "약 4 kHz 이상")
+        ]):
+            spin = QSpinBox()
+            spin.setRange(0, 100)
+            spin.setSuffix("%")
+            spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+            bind(spin, "setAccessibleName", title + " 억제 비율")
+            bind(spin, "setToolTip", span)
+            caption = label(title)
+            bind(caption, "setToolTip", span)
+            caption.setBuddy(spin)
+            bands.addWidget(caption, 0, column)
+            bands.addWidget(spin, 1, column)
+            bands.setColumnStretch(column, 1)
+            self.band_levels[band] = spin
+        cleanup.addLayout(bands)
+        details.addWidget(self.cleanup, 4, 0, 1, 2)
+        details.addWidget(divider(), 5, 0, 1, 2)
+
+        self.accompaniment = combo([("sum", "악기 스템 합산"), ("subtract", "원본에서 보컬 빼기"), ("blend", "두 방식 혼합")])
+        bind(self.accompaniment, "setAccessibleName", "반주 생성 방식")
+        bind(self.accompaniment, "setToolTip", "혼합은 악기 합산과 보컬 빼기를 절반씩 사용합니다. 앙상블에서는 Demucs 반주에 적용합니다.")
         self.model_name = label("")
         self.device = combo([("auto", "자동 (CUDA 우선)"), ("cuda", "GPU (CUDA)"), ("cpu", "CPU")])
         bind(self.device, "setAccessibleName", "분리 장치 선택")
@@ -428,16 +527,38 @@ class SettingsPanel(QFrame):
         self.overlap.setDecimals(2)
         self.overlap.setSingleStep(0.05)
         bind(self.overlap, "setToolTip", "분리할 오디오 구간이 서로 겹치는 비율")
-        for i, (title, widget) in enumerate([("모델 이름", self.model_name), ("장치", self.device),
-                                             ("Shifts", self.shifts), ("Overlap", self.overlap)], start=4):
-            details.addWidget(label(title), i, 0)
+        for i, (title, widget) in enumerate([("반주 생성 방식", self.accompaniment),
+                                             ("모델 이름", self.model_name), ("장치", self.device),
+                                             ("Shifts", self.shifts), ("Overlap", self.overlap)], start=6):
+            caption = label(title)
+            caption.setBuddy(widget)
+            caption.setWordWrap(True)
+            details.addWidget(caption, i, 0)
             details.addWidget(widget, i, 1)
+        self.fixed_seed = checkbox("반복 실행 시 시드 고정")
+        bind(self.fixed_seed, "setToolTip", "같은 파일과 설정에 같은 시프트 위치를 사용합니다. 해제하면 실행마다 새 위치를 고릅니다.")
+        self.seed = QSpinBox()
+        self.seed.setRange(0, 2**31 - 1)
+        bind(self.seed, "setAccessibleName", "고정 시드")
+        details.addWidget(self.fixed_seed, 11, 0, 1, 2)
+        seed_caption = label("시드")
+        seed_caption.setBuddy(self.seed)
+        seed_row = QHBoxLayout()
+        seed_row.addWidget(seed_caption)
+        seed_row.addWidget(self.seed, 1)
+        details.addLayout(seed_row, 12, 0, 1, 2)
         details.setColumnStretch(1, 1)
         layout.addWidget(advanced)
         layout.addStretch()
         browse.clicked.connect(self.browse_output)
+        self.accompaniment.currentIndexChanged.connect(self.method_changed)
+        self.fixed_seed.toggled.connect(self.seed.setEnabled)
+        self.separation_strength.valueChanged.connect(self.update_cleanup_controls)
+        self.bleed_reduction_db.valueChanged.connect(self.update_cleanup_controls)
         for signal in (self.stem.currentIndexChanged, self.device.currentIndexChanged,
                        self.separation_strength.valueChanged, self.bleed_reduction_db.valueChanged,
+                       self.fixed_seed.toggled, self.seed.valueChanged, self.auto_reduction.toggled,
+                       self.protect_quiet.toggled, *(spin.valueChanged for spin in self.band_levels.values()),
                        self.shifts.valueChanged, self.overlap.valueChanged, self.folder.textChanged):
             signal.connect(self.save)
         self.restore()
@@ -467,18 +588,23 @@ class SettingsPanel(QFrame):
         self.save()
 
     def model_chosen(self, model):
-        if model == "htdemucs_6s":
+        if model in FIXED_MODES:
+            self.mode.choose(FIXED_MODES[model])
+        elif model == "htdemucs_6s":
             self.mode.choose("6")
         elif self.mode.value() == "6":
             self.mode.choose("4")
         self.update_stems()
 
     def mode_chosen(self, mode):
-        if mode == "6":
+        if mode == "6" and self.model.value() != "roformer_6s":
             self.model.choose("htdemucs_6s")
         self.update_stems()
 
     def update_stems(self):
+        model = self.model.value()
+        for key, widget in self.mode.buttons.items():
+            widget.setEnabled(model not in FIXED_MODES or key == FIXED_MODES[model])
         previous = self.stem.currentData()
         self.stem.blockSignals(True)
         self.stem.clear()
@@ -486,8 +612,23 @@ class SettingsPanel(QFrame):
             self.stem.add_caption(STEMS[key], key)
         select(self.stem, previous)
         self.stem.blockSignals(False)
-        self.model_name.setText(self.model.value())
+        self.model_name.setText(model)
+        bind(self.model_note, "setText", MODEL_NOTES[model])
+        self.license_note.setVisible(model == "roformer_6s")
+        self.accompaniment.blockSignals(True)
+        select(self.accompaniment, "subtract" if model in VOCAL_ROFORMERS else self.demucs_method)
+        self.accompaniment.blockSignals(False)
+        self.accompaniment.setEnabled(self.mode.value() == "2" and model not in VOCAL_ROFORMERS)
         self.save()
+
+    def method_changed(self):
+        self.demucs_method = self.accompaniment.currentData()
+        self.save()
+
+    def update_cleanup_controls(self):
+        processing = self.separation_strength.value() > 0
+        self.reduction_row.setEnabled(processing)
+        self.cleanup.setEnabled(processing and self.bleed_reduction_db.value() > 0)
 
     def browse_output(self):
         path = QFileDialog.getExistingDirectory(self, t("출력 폴더 선택"), self.folder.text(),
@@ -503,6 +644,10 @@ class SettingsPanel(QFrame):
             output_kind=self.kind, audio_format=self.formats["audio"], video_format=self.formats["video"],
             quality=self.quality.value(), output_dir=self.folder.text().strip(),
             separation_strength=self.separation_strength.value(), bleed_reduction_db=self.bleed_reduction_db.value(),
+            accompaniment_method=self.accompaniment.currentData(), auto_reduction=self.auto_reduction.isChecked(),
+            protect_quiet=self.protect_quiet.isChecked(), seed=self.seed.value() if self.fixed_seed.isChecked() else None,
+            low_reduction_pct=self.band_levels["low"].value(), mid_reduction_pct=self.band_levels["mid"].value(),
+            high_reduction_pct=self.band_levels["high"].value(),
         )
 
     def apply_settings(self, config, qualities):
@@ -515,12 +660,22 @@ class SettingsPanel(QFrame):
             self.set_kind(config.output_kind)
             self.model.choose(config.model)
             self.mode.choose(config.stem_mode)
+            if config.model not in VOCAL_ROFORMERS:
+                self.demucs_method = config.accompaniment_method
             self.update_stems()
             select(self.stem, "vocals" if config.vocals_only else config.selected_stem)
             self.shifts.setValue(config.shifts)
             self.overlap.setValue(config.overlap)
             self.separation_strength.setValue(config.separation_strength)
             self.bleed_reduction_db.setValue(config.bleed_reduction_db)
+            self.auto_reduction.setChecked(config.auto_reduction)
+            self.protect_quiet.setChecked(config.protect_quiet)
+            for band, spin in self.band_levels.items():
+                spin.setValue(getattr(config, f"{band}_reduction_pct"))
+            self.update_cleanup_controls()
+            self.fixed_seed.setChecked(config.seed is not None)
+            self.seed.setValue(config.seed if config.seed is not None else 0)
+            self.seed.setEnabled(config.seed is not None)
             select(self.device, config.device)
             self.folder.setText(config.output_dir)
         finally:
@@ -531,10 +686,15 @@ class SettingsPanel(QFrame):
         if not self.loading:
             self.settings.setValue("options", json.dumps(asdict(self.options()), ensure_ascii=False))
             self.settings.setValue("qualities", json.dumps(self.qualities))
+            # Vocal-only models force subtraction without changing the user's Demucs preference.
+            self.settings.setValue("demucsMethod", self.demucs_method)
 
     def restore(self):
+        method = self.settings.value("demucsMethod", "sum")
+        if method in ("sum", "subtract", "blend"):
+            self.demucs_method = method
         try:
-            opts = Options(**json.loads(self.settings.value("options", "{}")))
+            opts = Options.from_saved(json.loads(self.settings.value("options", "{}")))
             self.apply_settings(opts, json.loads(self.settings.value("qualities", "{}")))
         except (TypeError, ValueError, KeyError):
             self.apply_settings(Options(), {})
@@ -551,8 +711,8 @@ class SettingsPanel(QFrame):
         self.presets.blockSignals(True)
         self.presets.clear()
         self.presets.add_caption("프리셋 선택", "")
-        for key, (title, *_) in BUILTIN_PRESETS.items():
-            self.presets.add_caption(title, "builtin/" + key)
+        for key, preset in BUILTIN_PRESETS.items():
+            self.presets.add_caption(preset.title, "builtin/" + key)
         for name in sorted(self.custom_presets(), key=str.casefold):
             self.presets.add_caption("내 프리셋 · {name}", "user/" + name, name=name)
         select(self.presets, selected)
@@ -567,22 +727,19 @@ class SettingsPanel(QFrame):
     def apply_selected_preset(self):
         source, _, name = (self.presets.currentData() or "").partition("/")
         if source == "builtin":
-            _, mode, stem, shifts = BUILTIN_PRESETS[name]
-            options = self.options()
-            options.model = "htdemucs_ft"
-            options.stem_mode = mode
-            options.selected_stem = stem
-            options.vocals_only = stem == "vocals"
-            options.shifts = shifts
-            options.overlap = 0.25
-            defaults = Options()
-            options.separation_strength = defaults.separation_strength
-            options.bleed_reduction_db = defaults.bleed_reduction_db
+            preset = BUILTIN_PRESETS[name]
+            current = self.options()
+            stem = preset.stem or (current.selected_stem if current.selected_stem in MODE_STEMS[preset.mode] else "all")
+            options = Options(model=preset.model, stem_mode=preset.mode, selected_stem=stem, vocals_only=stem == "vocals",
+                              shifts=preset.shifts, overlap=preset.overlap, bleed_reduction_db=preset.reduction,
+                              auto_reduction=preset.auto, device=current.device, output_dir=current.output_dir,
+                              output_kind=current.output_kind, audio_format=current.audio_format,
+                              video_format=current.video_format, quality=current.quality)
             self.apply_settings(options, self.qualities)
         elif source == "user":
             try:
                 data = self.custom_presets()[name]
-                self.apply_settings(Options(**data["options"]), data["qualities"])
+                self.apply_settings(Options.from_saved(data["options"]), data.get("qualities", {}))
             except (TypeError, ValueError, KeyError):
                 QMessageBox.warning(self, t("프리셋"), t("저장된 프리셋을 불러올 수 없습니다."))
                 self.refresh_presets()
@@ -645,6 +802,7 @@ class SettingsPanel(QFrame):
 
 class PreviewPane(QWidget):
     message = Signal(str)
+    trial_requested = Signal()
 
     def __init__(self):
         super().__init__()
@@ -672,9 +830,27 @@ class PreviewPane(QWidget):
         bind(self.seek, "setAccessibleName", "재생 위치")
         self.time = label("00:00 / 00:00", "timing")
         controls.addWidget(self.play)
+        self.compare = button("A/B")
+        bind(self.compare, "setAccessibleName", "원본과 분리 결과 전환")
+        bind(self.compare, "setToolTip", "같은 위치에서 원본과 선택한 결과를 전환합니다.")
+        controls.addWidget(self.compare)
         controls.addWidget(self.seek, 1)
         controls.addWidget(self.time)
         layout.addLayout(controls)
+        trial_bar = QHBoxLayout()
+        self.run_trial = button("시험 분리")
+        bind(self.run_trial, "setToolTip", "현재 재생 위치부터 선택한 길이만큼 분리합니다.")
+        self.trial_seconds = QSpinBox()
+        self.trial_seconds.setRange(10, 30)
+        self.trial_seconds.setValue(15)
+        bind(self.trial_seconds, "setAccessibleName", "시험 구간 길이")
+        bind(self.trial_seconds, "setSuffix", "초")
+        self.trial_status = label("", "timing")
+        self.trial_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        trial_bar.addWidget(self.run_trial)
+        trial_bar.addWidget(self.trial_seconds)
+        trial_bar.addWidget(self.trial_status, 1)
+        layout.addLayout(trial_bar)
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
         self.audio.setVolume(0.8)
@@ -682,7 +858,12 @@ class PreviewPane(QWidget):
         self.entry = None
         self.pending = None
         self.output_folder = None
+        self.trial = None
+        self.last_result = None
+        self.track_offset = 0
         self.play.clicked.connect(self.toggle)
+        self.compare.clicked.connect(self.compare_tracks)
+        self.run_trial.clicked.connect(self.trial_requested)
         self.tracks.currentIndexChanged.connect(self.select_track)
         self.open_dir.clicked.connect(self.open_results)
         self.player.durationChanged.connect(self.update_clock)
@@ -690,7 +871,7 @@ class PreviewPane(QWidget):
         self.player.playbackStateChanged.connect(self.sync_play)
         self.player.mediaStatusChanged.connect(self.loaded)
         self.player.errorOccurred.connect(self.player_error)
-        self.seek.sliderReleased.connect(lambda: self.player.setPosition(self.seek.value()))
+        self.seek.sliderReleased.connect(lambda: self.player.setPosition(self.seek.value() - self.track_offset))
         self.set_entry(None)
 
     def open_results(self):
@@ -698,6 +879,10 @@ class PreviewPane(QWidget):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.output_folder)))
 
     def toggle(self):
+        if self.pending:
+            source, position, resume = self.pending
+            self.pending = (source, position, not resume)
+            return
         if self.player.isPlaying():
             self.player.pause()
         else:
@@ -705,10 +890,12 @@ class PreviewPane(QWidget):
 
     def update_clock(self, *_):
         duration = max(0, self.player.duration())
-        self.seek.setRange(0, min(duration, 2**31 - 1))
+        end = duration + self.track_offset
+        position = self.player.position() + self.track_offset
+        self.seek.setRange(min(self.track_offset, 2**31 - 1), min(end, 2**31 - 1))
         if not self.seek.isSliderDown():
-            self.seek.setValue(min(self.player.position(), 2**31 - 1))
-        self.time.setText(f"{time_text(self.player.position()/1000)} / {time_text(duration/1000)}")
+            self.seek.setValue(min(position, 2**31 - 1))
+        self.time.setText(f"{time_text(position/1000)} / {time_text(end/1000)}")
 
     def sync_play(self, *_):
         active = self.player.isPlaying()
@@ -737,28 +924,66 @@ class PreviewPane(QWidget):
         return self.entry.path if self.entry else None
 
     def select_track(self, *_):
-        if self.entry:
-            self.entry.preview_choice = self.tracks.currentData()
+        path = self.tracks.currentData()
+        if self.entry and path not in self.trial_paths():
+            self.entry.preview_choice = path
+        if self.entry and path not in (str(self.entry.path), str(self.trial.original) if self.trial else None):
+            self.last_result = path
         self.switch()
 
-    def switch(self):
+    def trial_paths(self):
+        return {str(p) for p in (self.trial.original, *self.trial.outputs.values())} if self.trial else set()
+
+    def timeline_position(self):
+        if self.pending:
+            return self.track_offset + self.pending[1]
+        return self.track_offset + self.player.position()
+
+    def compare_tracks(self):
+        if not self.entry:
+            return
+        current = self.tracks.currentData()
+        trial_paths = self.trial_paths()
+        trial_original = str(self.trial.original) if self.trial else None
+        if current in (str(self.entry.path), trial_original):
+            options = self.trial.outputs if current == trial_original else self.entry.outputs
+            target = self.last_result
+            if not target or target not in {str(p) for p in options.values()}:
+                target = str(options.get("vocals") or next(iter(options.values()), ""))
+            if not target and self.trial:
+                target = str(self.trial.outputs.get("vocals") or next(iter(self.trial.outputs.values())))
+        else:
+            target = trial_original if current in trial_paths else str(self.entry.path)
+        select(self.tracks, target)
+
+    def switch(self, position=None):
         path = self.tracks.currentData()
         if path:
             url = QUrl.fromLocalFile(str(path))
             if self.player.source() != url:
-                if self.pending and self.pending[0] == self.player.source():
-                    _, position, resume = self.pending
+                if position is None:
+                    position = self.timeline_position()
+                resume = self.pending[2] if self.pending else self.player.isPlaying()
+                if path in self.trial_paths():
+                    self.track_offset = self.trial.start_ms
+                    if position >= self.trial.start_ms + self.trial.duration_ms:
+                        position = self.trial.start_ms
                 else:
-                    position, resume = self.player.position(), self.player.isPlaying()
-                self.pending = (url, position, resume)
+                    result = Path(path)
+                    audio_only = result in self.entry.outputs.values() and result.suffix.lower() not in (".mp4", ".mkv")
+                    self.track_offset = self.entry.audio_offset_ms if audio_only else 0
+                self.pending = (url, max(0, position - self.track_offset), resume)
                 self.player.setSource(url)
 
-    def set_entry(self, entry, prefer_result=False):
+    def set_entry(self, entry, prefer_result=False, trial_selected=None, position=None):
         if entry is not self.entry:
             self.pending = None
             self.player.stop()
             self.player.setSource(QUrl())
+            self.track_offset = 0
+            self.last_result = None
         self.entry = entry
+        previous = self.tracks.currentData()
         self.tracks.blockSignals(True)
         self.tracks.clear()
         self.output_folder = None
@@ -767,12 +992,20 @@ class PreviewPane(QWidget):
             for stem, path in entry.outputs.items():
                 self.tracks.add_caption(STEMS.get(stem, stem), str(path))
                 self.output_folder = path.parent
+            if self.trial:
+                self.tracks.add_caption("시험 구간 원본", str(self.trial.original))
+                for stem, path in self.trial.outputs.items():
+                    self.tracks.addItem(t("시험 · {stem}", stem=t(STEMS.get(stem, stem))), str(path))
             result = entry.outputs.get("vocals") or next(iter(entry.outputs.values()), entry.path)
             select(self.tracks, str(result))
             if prefer_result:
                 entry.preview_choice = None
             if entry.preview_choice is not None:
                 select(self.tracks, entry.preview_choice)
+            if trial_selected is not None:
+                select(self.tracks, trial_selected)
+            elif previous in self.trial_paths():
+                select(self.tracks, previous)
         else:
             self.tracks.add_caption("파일 선택", None)
         self.tracks.blockSignals(False)
@@ -780,7 +1013,22 @@ class PreviewPane(QWidget):
         self.tracks.setEnabled(bool(entry))
         self.seek.setEnabled(bool(entry))
         self.open_dir.setEnabled(bool(self.output_folder))
-        self.switch()
+        self.compare.setEnabled(bool(entry and (entry.outputs or self.trial)))
+        self.switch(position)
+
+    def show_trial(self, trial):
+        self.trial = trial
+        result = trial.outputs.get("vocals") or next(iter(trial.outputs.values()))
+        self.last_result = str(result)
+        bind(self.trial_status, "setText", "시험 구간 {start}–{end}",
+             start=time_text(trial.start_ms / 1000), end=time_text((trial.start_ms + trial.duration_ms) / 1000))
+        self.set_entry(self.entry, trial_selected=str(result), position=trial.start_ms)
+
+    def clear_trial(self):
+        self.trial = None
+        bind(self.trial_status, "setText", "")
+        if self.entry:
+            self.set_entry(self.entry)
 
 
 @dataclass
@@ -791,6 +1039,7 @@ class Entry:
     error: str = ""
     outputs: dict[str, Path] = field(default_factory=dict)
     preview_choice: str | None = None
+    audio_offset_ms: int = 0
 
 
 class ProbeSignals(QObject):
@@ -806,21 +1055,25 @@ class ProbeTask(QRunnable):
     def run(self):
         try:
             from .media import probe
-            duration = probe(self.path).duration
+            info = probe(self.path)
+            lead = max(0, info.audio_start - info.video_start) if info.has_video else 0
+            result = (info.duration, round(lead * 1000))
         except Exception:
-            duration = None
-        self.signals.ready.emit(self.path, duration)
+            result = (None, 0)
+        self.signals.ready.emit(self.path, result)
 
 
 class FileWorker(QThread):
     progress = Signal(float, str)
 
-    def __init__(self, path, options, parent):
+    def __init__(self, path, options, parent, trial=None):
         super().__init__(parent)
         self.path = path
         self.options = options
         self.stop = threading.Event()
         self.outputs = {}
+        self.trial = trial
+        self.trial_result = None
         self.status = "실패"
         self.error = ""
 
@@ -835,8 +1088,14 @@ class FileWorker(QThread):
                 latest = now
 
         try:
-            from .pipeline import process_file
-            self.outputs = process_file(self.path, self.options, report, self.stop.is_set)
+            if self.trial:
+                from .trial import separate_trial
+                work, start_ms, seconds = self.trial
+                self.trial_result = separate_trial(self.path, work, start_ms, seconds,
+                                                   self.options, report, self.stop.is_set)
+            else:
+                from .pipeline import process_file
+                self.outputs = process_file(self.path, self.options, report, self.stop.is_set)
             self.status = "완료"
         except InterruptedError:
             self.status = "취소"
@@ -856,6 +1115,8 @@ class MainWindow(QMainWindow):
         self.finished_elapsed = ""
         self.entries = []
         self.worker = None
+        self.trial_worker = None
+        self.trial_dir = None
         self.batch = []
         self.batch_index = 0
         self.active = False
@@ -894,7 +1155,7 @@ class MainWindow(QMainWindow):
         self.options_panel.setMinimumWidth(332)
         middle.addWidget(self.options_panel, 6)
         workspace.addWidget(self.make_footer())
-        self.update_footer = UpdateFooter(lambda: self.active, self)
+        self.update_footer = UpdateFooter(lambda: self.active or self.trial_worker is not None, self)
         self.update_footer.installationStarted.connect(self.close)
         self.update_footer.busyChanged.connect(lambda _: self.update_actions())
         workspace.addWidget(self.update_footer, 0, Qt.AlignmentFlag.AlignRight)
@@ -902,6 +1163,7 @@ class MainWindow(QMainWindow):
         self.clock.setInterval(500)
         self.clock.timeout.connect(self.update_total)
         self.preview.message.connect(lambda detail: self.log_message("미리듣기 오류 · {detail}", detail=detail))
+        self.preview.trial_requested.connect(self.request_trial)
         self.queue.itemSelectionChanged.connect(self.selection_changed)
         QShortcut(QKeySequence.StandardKey.Open, self, activated=self.browse_files)
         self.queue.addAction(self.remove_action)
@@ -930,7 +1192,7 @@ class MainWindow(QMainWindow):
 
     def change_language(self):
         code = self.language_box.currentData()
-        if code == language() or self.active or self.update_footer.installing:
+        if code == language() or self.active or self.trial_worker or self.update_footer.installing:
             return
         self.apply_language(code)
         self.settings.setValue("language", code)
@@ -951,6 +1213,8 @@ class MainWindow(QMainWindow):
             self.set_row(entry)
         self.device_status.refresh()
         self.update_footer.retranslate()
+        if self.preview.trial:
+            self.preview.set_entry(self.preview.entry)
         if self.finished_counts:
             self.show_batch_summary()
         self.log.setPlainText("\n".join(self.render_log(*record) for record in self.log_records))
@@ -1197,10 +1461,12 @@ class MainWindow(QMainWindow):
         if len(self.entries) > first:
             self.queue_changed()
 
-    def probed(self, path, duration):
+    def probed(self, path, result):
+        duration, audio_offset_ms = result
         for row, entry in enumerate(self.entries):
             if entry.path == path:
                 entry.duration = duration
+                entry.audio_offset_ms = audio_offset_ms
                 self.queue.item(row, 1).setText("—" if duration is None else time_text(duration))
                 return
 
@@ -1212,7 +1478,13 @@ class MainWindow(QMainWindow):
         row = self.queue.currentRow()
         if row not in rows:
             row = rows[0] if rows else -1
-        self.preview.set_entry(self.entries[row] if 0 <= row < len(self.entries) else None)
+        entry = self.entries[row] if 0 <= row < len(self.entries) else None
+        if entry is not self.preview.entry:
+            if self.trial_worker:
+                self.trial_worker.stop.set()
+            else:
+                self.discard_trial()
+        self.preview.set_entry(entry)
         self.update_actions()
 
     def queue_menu(self, point):
@@ -1289,19 +1561,27 @@ class MainWindow(QMainWindow):
         hint = "설정 변경은 다음 파일부터 적용됩니다." if self.active else "MP4 · MKV · WAV · FLAC · MP3 외"
         bind(self.drop_hint, "setText", hint)
         self.cancel.setEnabled(self.active and not self.stop_batch)
-        self.start.setEnabled(not self.active and not self.update_footer.installing
+        self.start.setEnabled(not self.active and not self.trial_worker and editable
                               and any(e.status == "대기" for e in self.entries))
-        can_switch = not self.active and not self.update_footer.installing
+        trial_running = self.trial_worker is not None
+        self.preview.run_trial.setEnabled(editable and not self.active and self.preview.entry is not None
+                                          and not (trial_running and self.trial_worker.stop.is_set()))
+        self.preview.trial_seconds.setEnabled(self.preview.run_trial.isEnabled() and not trial_running)
+        bind(self.preview.run_trial, "setText", "시험 취소" if trial_running else "시험 분리")
+        bind(self.preview.run_trial, "setToolTip",
+             "시험 취소" if trial_running else "현재 재생 위치부터 선택한 길이만큼 분리합니다.")
+        can_switch = not self.active and not trial_running and not self.update_footer.installing
         self.language_box.setEnabled(can_switch)
         self.language_box.setToolTip(t("표시 언어" if can_switch else "작업이 끝난 후 언어를 변경할 수 있습니다."))
         self.count.setText(str(len(self.entries)))
 
     def start_batch(self):
-        if self.active or self.update_footer.installing:
+        if self.active or self.trial_worker or self.update_footer.installing:
             return
         self.batch = [e for e in self.entries if e.status == "대기"]
         if not self.batch:
             return
+        self.discard_trial()
         self.active = True
         self.batch_index = 0
         self.stop_batch = False
@@ -1312,6 +1592,60 @@ class MainWindow(QMainWindow):
         self.clock.start()
         self.update_actions()
         self.next_file()
+
+    def discard_trial(self):
+        if self.trial_dir is not None:
+            self.preview.clear_trial()
+            self.trial_dir.cleanup()
+            self.trial_dir = None
+
+    def request_trial(self):
+        if self.trial_worker:
+            self.trial_worker.stop.set()
+            bind(self.preview.trial_status, "setText", "취소 중…")
+            self.update_actions()
+            return
+        entry = self.preview.entry
+        if not entry or self.active or self.close_after_stop or self.update_footer.installing:
+            return
+        start_ms = self.preview.timeline_position()
+        self.discard_trial()
+        try:
+            self.trial_dir = TemporaryDirectory(prefix="demucs-trial-")
+        except OSError as error:
+            self.log_message("시험 분리 실패 · {detail}", detail=str(error))
+            bind(self.preview.trial_status, "setText", "시험 분리 실패")
+            self.log_toggle.setChecked(True)
+            return
+        trial = (Path(self.trial_dir.name), start_ms, self.preview.trial_seconds.value())
+        self.trial_worker = FileWorker(entry.path, self.options_panel.options(), self, trial=trial)
+        self.trial_worker.progress.connect(self.trial_progress)
+        self.trial_worker.finished.connect(self.trial_finished)
+        bind(self.preview.trial_status, "setText", "시작 중")
+        self.update_actions()
+        self.trial_worker.start()
+
+    def trial_progress(self, fraction, detail):
+        if self.trial_worker and not self.trial_worker.stop.is_set():
+            self.preview.trial_status.setText(f"{fraction:.0%}  {self.detail_text(detail)}")
+            self.preview.trial_status.setToolTip(self.preview.trial_status.text())
+
+    def trial_finished(self):
+        worker = self.trial_worker
+        self.trial_worker = None
+        self.preview.trial_status.setToolTip("")
+        if worker.trial_result and not worker.stop.is_set() and self.preview.source == worker.path:
+            self.preview.show_trial(worker.trial_result)
+        else:
+            self.discard_trial()
+            if worker.error and not worker.stop.is_set():
+                self.log_message("시험 분리 실패 · {detail}", detail=worker.error)
+                bind(self.preview.trial_status, "setText", "시험 분리 실패")
+                self.log_toggle.setChecked(True)
+        worker.deleteLater()
+        self.update_actions()
+        if self.close_after_stop:
+            self.close()
 
     def next_file(self):
         if self.stop_batch or self.batch_index >= len(self.batch):
@@ -1453,7 +1787,7 @@ class MainWindow(QMainWindow):
         if not self.update_footer.may_close():
             event.ignore()
             return
-        if self.active:
+        if self.active or self.trial_worker:
             event.ignore()
             if self.close_after_stop:
                 return
@@ -1464,9 +1798,12 @@ class MainWindow(QMainWindow):
             keep = confirm.addButton(t("계속 처리"), QMessageBox.ButtonRole.RejectRole)
             confirm.setDefaultButton(keep)
             confirm.exec()
-            if confirm.clickedButton() == quit_button and self.active:
+            if confirm.clickedButton() == quit_button and (self.active or self.trial_worker):
                 self.close_after_stop = True
-                self.cancel_work(True)
+                if self.trial_worker:
+                    self.request_trial()
+                else:
+                    self.cancel_work(True)
             elif confirm.clickedButton() == quit_button:
                 self.close()
             return
@@ -1475,6 +1812,8 @@ class MainWindow(QMainWindow):
         self.settings.sync()
         self.preview.player.stop()
         self.preview.player.setSource(QUrl())
+        self.preview.set_entry(None)
+        self.discard_trial()
         super().closeEvent(event)
 
 

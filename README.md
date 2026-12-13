@@ -22,13 +22,31 @@ Separate vocals and instruments from video or audio on Windows. Save the stems a
 |---|---|
 | 원본 화면에 보컬을 남긴 영상 | 영상 → MP4 → 보컬 |
 | 보컬을 제거한 영상 | 영상 → MP4 또는 MKV → 반주 |
-| 보컬만 담은 음원 | **보컬만 추출** 프리셋 → 적용 → 분리 시작. 24-bit WAV 보컬 한 개를 저장합니다. |
+| 보컬만 담은 음원 | **보컬만 추출** 프리셋 → 적용 → 원하는 음원 형식과 음질 선택 → 분리 시작 |
 | 작은 용량의 반주 음원 | 음원 → MP3 → 192 kbps → 반주 |
 | 악기별 파일 | **악기별 분리** 프리셋. 4개 스템을 각각 저장합니다. 6스템에서는 기타와 피아노도 따로 고를 수 있습니다. |
 
 **보컬**은 음악에서 사람의 목소리를 추출합니다. 방송이나 영상에서는 진행자의 말소리와 배경곡 가수의 노랫소리가 한 파일에 함께 남을 수 있습니다.
 
-**표준**, **최고 품질**, **6스템 모델**은 Demucs v4의 구간 길이와 겹침 방식으로 분리합니다. 고급 설정에서 **Shifts**가 1 이상이면 모델이 입력을 무작위로 조금 이동하므로 같은 설정으로 다시 실행해도 짧은 구간의 잔여음이 달라질 수 있습니다. 동일 입력을 반복 비교할 때는 **Shifts 0**으로 이 이동을 끌 수 있습니다.
+### 시험 분리와 모델 선택
+
+긴 파일은 미리듣기에서 원하는 위치로 이동하고 **10~30초**를 정한 뒤 **시험 분리**를 누르세요. **A/B**로 같은 위치의 원본과 선택한 결과를 바꿔 들을 수 있습니다. 시험용 WAV는 대기열 및 저장 폴더와 별도로 관리되며 새 작업을 시작하거나 앱을 닫으면 정리됩니다. 시험 구간과 전체 파일은 앞뒤 문맥과 분리 구간 경계가 달라 결과에 차이가 날 수 있습니다.
+
+| 프리셋 | 모델 | Shifts · Overlap | 잔여음 억제 |
+|---|---|---|---|
+| 빠른 분리 | Demucs 표준 | 1 · 25% | 끔 |
+| 기본 고품질 | Demucs FT | 1 · 50% | 6 dB |
+| 정밀 분리 | Demucs FT | 2 · 50% | 6 dB |
+| 원음 보존 | Demucs FT | 1 · 50% | 끔 |
+| 최고 품질 앙상블 | Demucs FT + BS-RoFormer | 1 · 50% | 자동, 최대 6 dB |
+
+**BS-RoFormer**와 **Mel-Band RoFormer**는 보컬을 추출하고 원본에서 보컬을 빼 반주를 만듭니다. **앙상블**은 Demucs FT와 BS-RoFormer를 순서대로 실행해 두 모델의 해당 스템을 반씩 섞습니다. 기타와 피아노가 필요하면 **RoFormer 6S**와 **6스템 모델**을 같은 구간에서 비교하세요. 기존 설정을 불러온 경우 **기본 고품질 → 적용**으로 새 기본값을 사용할 수 있습니다.
+
+> **RoFormer 6S 사용 전 확인**
+>
+> [가중치 배포처](https://huggingface.co/koidn/BS-RoFormer-SW-6stem#license)는 원본 라이선스를 미상으로 표시하며 별도의 이용 권한을 부여하지 않습니다. 사용하거나 재배포하기 전에 원저작자에게 조건을 확인하세요. 가중치는 설치 파일에 포함되지 않으며 이 모델로 처음 분리할 때 내려받습니다. 기존 Demucs 6스템 모델도 계속 선택할 수 있습니다.
+
+**반주 생성 방식**은 Demucs 2스템에서 악기 스템 합산, 원본에서 보컬 빼기, 두 방식의 50:50 혼합을 지원합니다. 앙상블에서는 Demucs 쪽 반주에 적용됩니다. **Shifts**는 입력 위치를 바꾸어 계산할 횟수이며 0은 이동을 끕니다. **반복 실행 시 시드 고정**으로 같은 장치와 설정에서 동일한 이동 순서를 사용할 수 있습니다. 새 기본 시드는 0입니다.
 
 기본 저장 위치는 원본 옆의 `separated\원본명\`입니다. 예를 들어 `공연.mp4`의 보컬 영상은 `공연_vocals.mp4`로 저장됩니다. 같은 이름의 결과가 있으면 새 번호 폴더를 만듭니다. 기존 파일을 다른 형식으로 다시 뽑으려면 대기열에서 해당 항목을 선택하고 **다시 대기**를 누릅니다.
 
@@ -40,6 +58,8 @@ Separate vocals and instruments from video or audio on Windows. Save the stems a
 |---|---|
 | **분리 강도** (0~100%) | 100%는 선택한 스템만 저장합니다. 50%는 원본과 분리한 스템을 같은 비율로 섞습니다. 0%는 원본 믹스를 선택한 출력 형식으로 저장합니다. |
 | **잔여음 억제** (0~24 dB) | 다른 소리가 우세한 시간·주파수에서 스템에 남은 소리를 설정한 값까지 줄입니다. 크게 설정하면 약한 목소리나 악기의 여운도 줄어들 수 있습니다. 0 dB는 추가 억제를 끕니다. |
+| **잔여음 자동 억제 · 작은 소리 보호** | 자동 억제는 주변 신호에 따라 최대 억제량 안에서 강도를 조정합니다. 작은 소리 보호는 약한 목소리와 악기의 여운이 줄어드는 것을 완화합니다. |
+| **저역 · 중역 · 고역** | 대역별로 최대 억제량의 0~100%를 적용합니다. 약 250 Hz와 4 kHz 부근에서 부드럽게 전환합니다. |
 
 예를 들어 보컬 뒤에 반주를 조금 남기려면 **보컬 · 분리 강도 75%**를 사용합니다. Demucs가 계산한 스템을 그대로 내보내려면 **100% · 0 dB**를 사용합니다. 같은 조절이 음원과 영상 출력에 모두 적용됩니다.
 
@@ -64,7 +84,7 @@ Separate vocals and instruments from video or audio on Windows. Save the stems a
 
 ### 장치와 긴 파일
 
-상단의 **분리 장치**에서 CPU 또는 GPU의 실제 이름을 확인할 수 있습니다. **고급 설정**에서 장치를 바꾸면 표시도 바로 바뀝니다. 자동은 사용 가능한 CUDA GPU를 우선합니다. 사용한 장치와 모델 다운로드 진행 상황은 작업 기록에도 표시됩니다. 미디어는 이 PC에서 처리하고, 모델 가중치는 처음 필요할 때 Demucs 공식 서버에서 내려받아 사용자 계정의 PyTorch 캐시에 보관합니다. 같은 모델과 스템은 이후 오프라인으로 사용할 수 있습니다.
+상단의 **분리 장치**에 CPU 또는 GPU 이름이 표시됩니다. 자동은 사용 가능한 CUDA GPU를 우선합니다. 미디어는 이 PC에서 처리합니다. 필요한 가중치만 처음 사용할 때 내려받아 검증하고 PyTorch 캐시에 보관합니다. 추가 다운로드는 BS-RoFormer 약 639 MB, Mel-Band RoFormer 약 1,008 MB, RoFormer 6S 약 699 MB입니다. 앙상블은 Demucs FT와 BS-RoFormer의 캐시를 재사용하며 중간 스템을 위한 디스크 공간이 더 필요합니다. [모델 출처](THIRD_PARTY.md)
 
 긴 파일은 짧은 구간으로 나눠 처리합니다. 임시 파일은 저장 위치의 디스크를 사용합니다. 5시간짜리 스테레오 44.1 kHz의 경우 디코딩한 원본과 분리 중인 스템 각각에 약 6.35 GB가 필요합니다. 전체 스템을 영상으로 저장하면 최종 영상 파일들도 각각 공간을 차지합니다. **취소** 메뉴에서 현재 파일만 건너뛰거나 대기열 처리를 중지할 수 있습니다.
 
@@ -102,13 +122,31 @@ CUDA 라이브러리를 제외한 CPU 전용 빌드는 `.\build.ps1 -TorchBuild 
 |---|---|
 | Original video with the vocal track | Video → MP4 → vocals |
 | Video with just the backing track | Video → MP4 or MKV → accompaniment |
-| A vocal recording | Apply the vocals-only preset. It writes one 24-bit WAV file. |
+| A vocal recording | Apply the vocals-only preset, then select your preferred audio format and quality. |
 | A compact instrumental track | Audio → MP3 → 192 kbps → accompaniment |
 | Separate instruments | Apply the instrument preset for four files. The six-stem model also separates guitar and piano. |
 
 **Vocals** extracts voices from music. For a broadcast or video with a song playing in the background, the exported track can contain both the presenter’s speech and the singer’s voice.
 
-**Standard**, **Best quality**, and the **6-stem model** use the Demucs v4 window length and overlap method. With **Shifts** set to 1 or higher, the model shifts the input by a small random offset, so bleed in a short passage can vary between runs. Set **Shifts** to **0** in Advanced settings to turn off the random shift when comparing repeated exports of the same input.
+### Trial separation and models
+
+Seek to a passage in the preview, choose **10–30 seconds** and click **Trial separation**. Choose a stem and press **A/B** to switch between it and the original at the same position. Trial WAVs are temporary and separate from the queue and export folder. Starting another job or closing the app clears them. The full recording can produce different results because it includes more context and uses different window boundaries.
+
+| Preset | Model | Shifts · Overlap | Bleed reduction |
+|---|---|---|---|
+| Fast separation | Standard Demucs | 1 · 25% | Off |
+| Balanced quality | Demucs FT | 1 · 50% | 6 dB |
+| Precision separation | Demucs FT | 2 · 50% | 6 dB |
+| Preserve detail | Demucs FT | 1 · 50% | Off |
+| Highest quality ensemble | Demucs FT + BS-RoFormer | 1 · 50% | Adaptive, up to 6 dB |
+
+**BS-RoFormer** and **Mel-Band RoFormer** extract vocals and subtract them from the mix for the instrumental. **Ensemble** runs Demucs FT and BS-RoFormer sequentially and averages corresponding stems. For guitar and piano, compare **RoFormer 6S** with the Demucs **6-stem model** on the same passage. Apply **Balanced quality** to use the new defaults after loading older settings.
+
+> **Before using RoFormer 6S**
+>
+> The [checkpoint mirror](https://huggingface.co/koidn/BS-RoFormer-SW-6stem#license) lists the original license as unknown and grants no additional rights. Confirm the terms with the original author before use or redistribution. The installer excludes the weights. They download on the first job using this model. The existing Demucs 6-stem model remains available.
+
+**Instrumental method** offers the sum of the instrument stems, the mix minus vocals, or a 50:50 blend in Demucs two-stem mode. In Ensemble it applies to the Demucs instrumental. **Shifts** controls the number of shifted passes. Zero disables shifting. **Use a fixed seed** repeats the same shift sequence on the same setup. The new default seed is 0.
 
 Outputs go into `separated\<original name>\` beside the source by default. For example, the vocal video from `concert.mp4` is named `concert_vocals.mp4`. A repeat export creates a numbered folder. Requeue an item to export it again with different settings.
 
@@ -120,6 +158,8 @@ The defaults are **Best quality, 100% separation strength, and 6 dB bleed reduct
 |---|---|
 | **Separation strength** (0–100%) | At 100%, the file contains only the selected stem. At 50%, the original mix and the processed stem contribute equally. At 0%, the app exports the original mix in the selected format. |
 | **Bleed reduction** (0–24 dB) | Attenuates the stem by up to the chosen amount at times and frequencies where other sounds dominate. Higher settings can soften quiet words or instrument tails. Set it to 0 dB to turn off this extra processing. |
+| **Adaptive bleed reduction · Protect quiet sounds** | Adapt the reduction to the surrounding audio within the selected maximum. Protect quiet vocals and decaying notes from excessive attenuation. |
+| **Low · Mid · High** | Set each band's share of the maximum reduction from 0 to 100%. The bands cross over gradually near 250 Hz and 4 kHz. |
 
 For example, select **Vocals** and **75% strength** to leave some backing in a vocal recording. Use **100% and 0 dB** to export the direct Demucs prediction. Both controls apply to audio and video exports.
 
@@ -144,7 +184,7 @@ Demucs processes stereo audio at 44.1 kHz. WAV and FLAC exports return to the so
 
 ### Hardware and long recordings
 
-The header shows the active separation device, including the GPU model name. Choose automatic selection, a CUDA GPU, or CPU in the advanced settings to update the display immediately. Automatic selection uses CUDA when available. The job log shows the active device and model download progress. Media stays on your PC. Demucs downloads each required checkpoint into the account's PyTorch cache on first use. Cached models and stems work offline.
+The header shows the active CPU or GPU. Automatic selection uses CUDA when available. Media stays on your PC. The app downloads and verifies only the required weights on first use, then reuses the PyTorch cache offline. BS-RoFormer requires about 639 MB, Mel-Band RoFormer 1,008 MB and RoFormer 6S 699 MB. Ensemble reuses the Demucs FT and BS-RoFormer weights and needs additional disk space for intermediate stems. [Model sources](THIRD_PARTY.md)
 
 The app processes long recordings in overlapping windows. Temporary files use the selected output disk. For five hours of 44.1 kHz stereo material, allow about 6.35 GB for the decoded input and another 6.35 GB for each intermediate stem. Each exported video also needs space for its picture stream. You can skip the current file or stop the batch.
 

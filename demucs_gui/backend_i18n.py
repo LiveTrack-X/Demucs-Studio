@@ -7,6 +7,15 @@ from .i18n import language
 
 
 ENGLISH = {
+    "시험 구간은 10~30초로 설정해 주세요.": "Choose a trial length from 10 to 30 seconds.",
+    "선택한 위치에 재생할 오디오가 없습니다.": "There is no audio to preview at the selected position.",
+    "반주 생성 방식을 확인해 주세요.": "Check the instrumental method.",
+    "원본과 보컬로 반주 구성 중": "Building instrumental from the mix and vocals",
+    "시드는 0~2147483647 사이의 정수로 설정해 주세요.": "Use a seed between 0 and 2147483647.",
+    "대역별 억제 비율은 0~100% 사이의 정수로 설정해 주세요.": "Set each band to an integer from 0 to 100%.",
+    "잔여음 억제 설정을 확인해 주세요.": "Check the bleed reduction settings.",
+    "모델 결과를 결합하는 중": "Blending model predictions",
+    "모델 다운로드 실패 · {detail}": "Model download failed · {detail}",
     "분리를 취소했습니다.": "Separation canceled.",
     "지원하지 않는 모델입니다. {model}": "Unsupported model: {model}",
     "선택한 모델과 스템 수의 조합을 지원하지 않습니다.": "The selected model does not support this number of stems.",
@@ -52,7 +61,7 @@ ENGLISH = {
     "16-bit 무손실": "16-bit lossless",
     "24-bit 무손실": "24-bit lossless",
     "분리 모델과 스템 구성을 다시 선택해 주세요.": "Choose a valid model and stem configuration.",
-    "6스템 분리에는 htdemucs_6s 모델이 필요합니다.": "Six-stem separation requires the htdemucs_6s model.",
+    "6스템 분리에는 6스템 모델이 필요합니다.": "Select a six-stem model for six-stem separation.",
     "선택한 스템이 현재 분리 모드에 없습니다.": "This stem is unavailable in the current separation mode.",
     "보컬만 저장할 때는 보컬 스템을 선택해 주세요.": "Select the vocals stem when exporting vocals only.",
     "연산 장치를 다시 선택해 주세요.": "Choose a supported processing device.",

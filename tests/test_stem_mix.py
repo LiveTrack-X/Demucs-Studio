@@ -3,15 +3,16 @@ import pytest
 import soundfile as sf
 
 from demucs_gui import stem_mix
+from demucs_gui.config import Options
 
 
-def render(tmp_path, mix, stem, strength, reduction, container="WAV"):
+def render(tmp_path, mix, stem, strength, reduction, container="WAV", options=None):
     source, target = tmp_path / "mix.wav", tmp_path / "stem.wav"
     sf.write(source, mix, 44100, subtype="FLOAT", format=container)
     sf.write(target, stem, 44100, subtype="FLOAT", format=container)
     reports = []
     stem_mix.apply_in_place(source, target, strength, reduction,
-                            lambda value, _: reports.append(value), lambda: False)
+                            lambda value, _: reports.append(value), lambda: False, options)
     assert reports[-1] == 1 and reports == sorted(reports)
     np.testing.assert_array_equal(sf.read(source, dtype="float32")[0], mix)
     assert sf.info(target).frames == len(mix) and sf.info(target).format == container
@@ -105,3 +106,49 @@ def test_renderer_stops_between_blocks_without_modifying_original(tmp_path):
                                 lambda: bool(reports))
     assert len(reports) == 1 and reports[0] < 1
     np.testing.assert_array_equal(sf.read(source, dtype="float32")[0], mix)
+
+
+def test_band_controls_apply_separate_db_ceilings(tmp_path):
+    x = np.arange(65536)
+    tones = np.sin(2 * np.pi / 2048 * x[:, None] * np.array([4, 81, 377]))
+    mono = (tones.sum(axis=1) * .03).astype("float32")
+    stem = np.column_stack((mono, -mono))
+    options = Options(protect_quiet=False, low_reduction_pct=0, mid_reduction_pct=50, high_reduction_pct=100)
+    out = render(tmp_path, 13 * stem, stem, 100, 12, options=options)
+    core = slice(12288, -12288)
+    amplitudes = np.linalg.lstsq(tones[core], out[core, 0], rcond=None)[0]
+    np.testing.assert_allclose(20 * np.log10(amplitudes / .03), [0, -6, -12], atol=.015)
+
+
+def test_auto_reduces_the_cut_on_a_target_dominant_passage(tmp_path):
+    x = np.arange(65536)
+    tones = np.sin(2 * np.pi / 2048 * x[:, None] * np.array([44, 155]))
+    stem = np.column_stack([tones @ [.5, .005]] * 2).astype("float32")
+    mix = np.column_stack([tones @ [.5, .105]] * 2).astype("float32")
+    core = slice(12288, -12288)
+    for auto, expected_db in [(False, -18), (True, -5.4)]:
+        out = render(tmp_path, mix, stem, 100, 18, options=Options(auto_reduction=auto, protect_quiet=False))
+        amps = np.linalg.lstsq(tones[core], out[core, 0], rcond=None)[0]
+        np.testing.assert_allclose(20 * np.log10(amps / [.5, .005]), [0, expected_db], atol=.01)
+
+
+def test_protection_preserves_quiet_notes_and_their_decay_across_blocks(tmp_path, monkeypatch):
+    x = np.arange(65536)
+    t = (x - 32768) / 44100
+    carrier = np.sin(2 * np.pi * x * 65 / 2048)
+    # First a clean quiet note under louder backing in a separate band, then
+    # the note decays into backing at the very same frequency.
+    note = .05 * carrier * np.exp(-np.maximum(t, 0) / .03)
+    backing = .36 * np.sin(2 * np.pi * x * 199 / 2048) + np.where(t > 0, .12 * carrier, 0)
+    stem = np.column_stack((note, -note)).astype("float32")
+    mix = stem + np.column_stack((backing, -backing)).astype("float32")
+    legacy = render(tmp_path, mix, stem, 100, 12, options=Options(protect_quiet=False))
+    protected = render(tmp_path, mix, stem, 100, 12, options=Options(protect_quiet=True))
+    quiet = (t > -.4) & (t < -.2)
+    np.testing.assert_allclose(protected[quiet], stem[quiet], atol=4e-7, rtol=0)
+    assert np.mean(protected[quiet] ** 2) > 2.5 * np.mean(legacy[quiet] ** 2)
+    decay = (t > .044) & (t < .075)
+    assert np.mean(protected[decay] ** 2) > 2 * np.mean(legacy[decay] ** 2)
+    monkeypatch.setattr(stem_mix, "_BLOCK", 4096)
+    small = render(tmp_path, mix, stem, 100, 12, options=Options(protect_quiet=True))
+    np.testing.assert_allclose(small, protected, atol=2e-7, rtol=0)

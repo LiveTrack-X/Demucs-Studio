@@ -215,6 +215,38 @@ def decode(path: Path, dest: Path, info: MediaInfo, progress: Progress, cancelle
     return info
 
 
+def decode_excerpt(path: Path, dest: Path, info: MediaInfo, start_ms: int, seconds: int,
+                   progress: Progress, cancelled: Cancelled) -> None:
+    """Seek before decoding and keep the excerpt on the input's playback timeline."""
+    if not 10 <= seconds <= 30:
+        raise ValueError(msg("시험 구간은 10~30초로 설정해 주세요."))
+    start = max(0, start_ms) / 1000
+    duration = min(seconds, info.duration - start) if info.duration > 0 else seconds
+    frames = round(duration * MODEL_RATE)
+    if frames <= 0:
+        raise ValueError(msg("선택한 위치에 재생할 오디오가 없습니다."))
+    origin = min(info.audio_start, info.video_start) if info.has_video else info.audio_start
+    audio_offset = info.audio_start - origin
+    # A demuxer seek uses the absolute source timestamps. A short preroll
+    # supplies decoder/resampler history, including the MP3 bit reservoir.
+    seek = max(audio_offset, start - 1)
+    trim = round(max(0, start - seek) * MODEL_RATE)
+    lead = min(frames, round(max(0, audio_offset - start) * MODEL_RATE))
+    filters = ["asetpts=PTS-STARTPTS", f"aresample={MODEL_RATE}:async=1:min_hard_comp=0.003:first_pts=0",
+               f"atrim=start_sample={trim}", "asetpts=PTS-STARTPTS"]
+    if lead:
+        filters.append(f"adelay={lead}S:all=1")
+    if info.has_video and info.duration > 0:
+        filters.append(f"apad=whole_len={frames}")
+    filters.append(f"atrim=end_sample={frames}")
+    with _new_output(dest):
+        _run(["-ss", f"{origin + seek:.9f}", "-seek_timestamp", "1",
+              "-t", f"{duration + trim / MODEL_RATE + 1:.9f}", *_input(path),
+              "-map", f"0:{info.audio_index}", "-map_metadata", "-1", "-af", ",".join(filters),
+              "-ac", "2", "-c:a", "pcm_f32le", "-f", "wav", str(dest)],
+             duration, msg("오디오 읽는 중"), progress, cancelled)
+
+
 def _native_lossless(stem: Path, dest: Path, info: MediaInfo, fmt: str, quality: str,
                      progress: Progress, cancelled: Cancelled) -> None:
     """Evaluate a band-limited stem on each sample position of the source clock."""
